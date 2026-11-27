@@ -13,6 +13,13 @@ AirPlay protocols using [pyatv](https://pyatv.dev).
 Creates a venv at `~/.local/share/pyatv-venv` with pyatv and symlinks `atv`
 into `~/.local/bin`. On Debian/Ubuntu this needs the `python3-venv` package.
 
+To uninstall:
+
+```sh
+./uninstall.sh            # remove the symlink and venv
+./uninstall.sh --purge    # also delete pairing credentials and config
+```
+
 ## Usage
 
 ```sh
