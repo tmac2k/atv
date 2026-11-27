@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""atv - control any Apple TV on the LAN (wrapper around the pyatv library).
+
+Device selection (first match wins):
+  -d NAME      name (case-insensitive, substring ok), IP, or identifier
+  $ATV_DEVICE  same format
+  default      set with `atv default NAME`
+  only one paired Apple TV -> that one
+
+Credentials live in ~/.pyatv.conf (pyatv's standard storage).
+"""
+import os
+import sys
+
+try:
+    import pyatv  # noqa: F401
+except ImportError:
+    # Fall back to the venv created by install.sh
+    _prefix = os.path.expanduser("~/.local/share/pyatv-venv")
+    _venv = os.path.join(_prefix, "bin", "python")
+    if os.path.exists(_venv) and os.path.realpath(sys.prefix) != os.path.realpath(_prefix):
+        os.execv(_venv, [_venv, os.path.abspath(__file__), *sys.argv[1:]])
+    sys.exit("atv: pyatv not installed; run ./install.sh (or pip install pyatv)")
+
+import argparse
+import asyncio
+import json
+import termios
+import tty
+from pathlib import Path
+
+import pyatv
+from pyatv.const import OperatingSystem, Protocol, InputAction, PowerState
+from pyatv.storage.file_storage import FileStorage
+
+CFG_DIR = Path.home() / ".config" / "atv"
+CACHE = CFG_DIR / "devices.json"
+DEFAULT = CFG_DIR / "default"
+
+KEYS = {
+    "up", "down", "left", "right", "select", "menu", "home", "home_hold",
+    "top_menu", "play", "pause", "play_pause", "stop", "next", "previous",
+    "volume_up", "volume_down", "skip_forward", "skip_backward",
+}
+ALIASES = {"ok": "select", "enter": "select", "back": "menu", "vol+": "volume_up",
+           "vol-": "volume_down", "pp": "play_pause", "fwd": "skip_forward",
+           "rew": "skip_backward"}
+
+
+def die(msg):
+    print(f"atv: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def load_cache():
+    try:
+        return json.loads(CACHE.read_text())
+    except Exception:
+        return {}
+
+
+def save_cache(cache):
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE.write_text(json.dumps(cache, indent=2))
+
+
+def is_appletv(conf):
+    return conf.device_info.operating_system == OperatingSystem.TvOS
+
+
+async def scan_all(loop, storage, timeout=5):
+    confs = [c for c in await pyatv.scan(loop, timeout=timeout, storage=storage) if is_appletv(c)]
+    cache = load_cache()
+    for c in confs:
+        cache[c.identifier] = {"name": c.name, "address": str(c.address),
+                               "model": str(c.device_info.model_str)}
+    save_cache(cache)
+    return confs
+
+
+def match(selector, entries):
+    """entries: list of (identifier, name, address). Returns matching identifiers."""
+    s = selector.lower()
+    for key in (lambda e: e[0].lower() == s, lambda e: e[2] == s,
+                lambda e: e[1].lower() == s, lambda e: s in e[1].lower()):
+        hits = [e[0] for e in entries if key(e)]
+        if hits:
+            return hits
+    return []
+
+
+def selector_from(args):
+    if args.device:
+        return args.device
+    if os.environ.get("ATV_DEVICE"):
+        return os.environ["ATV_DEVICE"]
+    if DEFAULT.exists():
+        return DEFAULT.read_text().strip()
+    return None
+
+
+async def resolve(loop, storage, args):
+    """Find the config for the selected device, using the cached IP for a fast unicast scan."""
+    sel = selector_from(args)
+    cache = load_cache()
+    entries = [(i, d["name"], d["address"]) for i, d in cache.items()]
+    if sel is None:
+        paired = [e for e in entries if _paired(storage, e[0])]
+        if len(paired) == 1:
+            ids = [paired[0][0]]
+        else:
+            die("which Apple TV? use -d NAME or `atv default NAME` (see `atv scan`)")
+    else:
+        ids = match(sel, entries)
+    if len(ids) > 1:
+        names = ", ".join(cache[i]["name"] for i in ids)
+        die(f"'{sel}' is ambiguous: {names}")
+    if ids:
+        ident = ids[0]
+        confs = await pyatv.scan(loop, identifier=ident, hosts=[cache[ident]["address"]],
+                                 timeout=3, storage=storage)
+        if confs:
+            return confs[0]
+    # cache miss or IP changed: full multicast scan
+    confs = await scan_all(loop, storage)
+    entries = [(c.identifier, c.name, str(c.address)) for c in confs]
+    ids = match(sel, entries) if sel else []
+    if len(ids) != 1:
+        die(f"no unique Apple TV matching '{sel}' (see `atv scan`)")
+    return next(c for c in confs if c.identifier == ids[0])
+
+
+def _paired(storage, ident):
+    for s in storage.settings:
+        if s.info.identifier == ident or ident in (s.info.identifier or ""):
+            return bool(s.protocols.companion.credentials)
+    return False
+
+
+async def do_pair(loop, storage, conf):
+    for proto in (Protocol.Companion, Protocol.AirPlay):
+        svc = conf.get_service(proto)
+        if svc is None:
+            continue
+        if svc.credentials:
+            print(f"{proto.name}: already paired")
+            continue
+        print(f"{proto.name}: a PIN should appear on '{conf.name}'")
+        pairing = await pyatv.pair(conf, proto, loop, storage=storage, name="atv")
+        try:
+            await pairing.begin()
+            if pairing.device_provides_pin:
+                pin = await loop.run_in_executor(None, input, "  PIN: ")
+                pairing.pin(int(pin.strip()))
+            await pairing.finish()
+            print(f"{proto.name}: {'paired' if pairing.has_paired else 'FAILED'}")
+        finally:
+            await pairing.close()
+    await storage.save()
+
+
+def getch():
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            ch += sys.stdin.read(2)
+        return ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+REMOTE_KEYS = {
+    "\x1b[A": "up", "\x1b[B": "down", "\x1b[D": "left", "\x1b[C": "right",
+    "\r": "select", "\x7f": "menu", "b": "menu", "h": "home", "t": "top_menu",
+    " ": "play_pause", "+": "volume_up", "=": "volume_up", "-": "volume_down",
+    ">": "skip_forward", "<": "skip_backward", "n": "next", "p": "previous",
+}
+
+
+async def remote_loop(loop, atv):
+    print("arrows=move  enter=select  backspace/b=back  h=home  t=top menu  space=play/pause\n"
+          "+/-=volume  </>=skip  n/p=next/prev  q=quit")
+    while True:
+        ch = await loop.run_in_executor(None, getch)
+        if ch in ("q", "\x03", "\x1b\x1b"):
+            break
+        cmd = REMOTE_KEYS.get(ch)
+        if cmd:
+            try:
+                await getattr(atv.remote_control, cmd)()
+            except Exception as e:
+                print(f"\r{cmd}: {e}")
+
+
+async def main():
+    p = argparse.ArgumentParser(prog="atv", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-d", "--device", help="Apple TV name / IP / identifier")
+    p.add_argument("command", nargs="?", default="remote",
+                   help="scan | pair | default NAME | remote | apps | app NAME | playing | "
+                        "on | off | power | text STR | key... (e.g. up down select menu home "
+                        "play_pause volume_up)")
+    p.add_argument("rest", nargs="*")
+    args = p.parse_args()
+    loop = asyncio.get_running_loop()
+    storage = FileStorage.default_storage(loop)
+    await storage.load()
+    cmd = args.command
+
+    if cmd == "scan":
+        confs = await scan_all(loop, storage)
+        dflt = DEFAULT.read_text().strip() if DEFAULT.exists() else None
+        for c in sorted(confs, key=lambda c: c.name):
+            paired = "paired" if c.get_service(Protocol.Companion) and \
+                c.get_service(Protocol.Companion).credentials else "not paired"
+            star = "*" if dflt and dflt.lower() in (c.name.lower(), c.identifier.lower()) else " "
+            print(f"{star} {c.name:24} {str(c.address):16} {c.device_info.model_str:22} {paired}")
+        return
+
+    if cmd == "default":
+        if not args.rest:
+            print(DEFAULT.read_text().strip() if DEFAULT.exists() else "(none)")
+            return
+        args.device = " ".join(args.rest)
+        conf = await resolve(loop, storage, args)
+        CFG_DIR.mkdir(parents=True, exist_ok=True)
+        DEFAULT.write_text(conf.identifier + "\n")
+        print(f"default: {conf.name} ({conf.address})")
+        return
+
+    if args.device is None and cmd not in KEYS | set(ALIASES) | {
+            "pair", "remote", "apps", "app", "playing", "on", "off", "power", "text"}:
+        # allow `atv "Living Room" up` style: first word is a device
+        args.device, cmd = cmd, (args.rest.pop(0) if args.rest else "remote")
+
+    conf = await resolve(loop, storage, args)
+    if cmd == "pair":
+        await do_pair(loop, storage, conf)
+        return
+    if not conf.get_service(Protocol.Companion) or not conf.get_service(Protocol.Companion).credentials:
+        die(f"'{conf.name}' isn't paired yet: run `atv -d \"{conf.name}\" pair`")
+
+    atv = await pyatv.connect(conf, loop, storage=storage)
+    try:
+        rc = atv.remote_control
+        if cmd == "remote":
+            print(f"Remote: {conf.name}")
+            await remote_loop(loop, atv)
+        elif cmd == "apps":
+            for a in sorted(await atv.apps.app_list(), key=lambda a: a.name.lower()):
+                print(f"{a.name:30} {a.identifier}")
+        elif cmd == "app":
+            want = " ".join(args.rest).lower()
+            if not want:
+                die("usage: atv app NAME|BUNDLE_ID|URL")
+            if "." in want and " " not in want or "://" in want:
+                await atv.apps.launch_app(" ".join(args.rest))
+            else:
+                apps = await atv.apps.app_list()
+                hit = [a for a in apps if a.name.lower() == want] or \
+                      [a for a in apps if want in a.name.lower()]
+                if not hit:
+                    die(f"no app matching '{want}' (see `atv apps`)")
+                await atv.apps.launch_app(hit[0].identifier)
+                print(f"launched {hit[0].name}")
+        elif cmd == "playing":
+            try:
+                print(await atv.metadata.playing())
+                app = atv.metadata.app
+                if app:
+                    print(f"App: {app.name} ({app.identifier})")
+            except Exception as e:
+                die(f"playing info unavailable ({e}); try re-running `atv pair` for AirPlay")
+        elif cmd in ("on", "off"):
+            await (atv.power.turn_on() if cmd == "on" else atv.power.turn_off())
+        elif cmd == "power":
+            print({PowerState.On: "on", PowerState.Off: "off"}.get(atv.power.power_state, "unknown"))
+        elif cmd == "text":
+            await atv.keyboard.text_set(" ".join(args.rest))
+        else:
+            for k in [cmd] + args.rest:
+                k = ALIASES.get(k, k)
+                hold = k.endswith(":hold")
+                k = k.removesuffix(":hold")
+                if k not in KEYS:
+                    die(f"unknown command '{k}'")
+                fn = getattr(rc, k)
+                if hold and k in {"up", "down", "left", "right", "select", "menu", "home"}:
+                    await fn(InputAction.Hold)
+                else:
+                    await fn()
+                await asyncio.sleep(0.15)
+    finally:
+        remaining = atv.close()
+        if remaining:
+            await asyncio.wait(remaining, timeout=2)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
