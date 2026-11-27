@@ -23,6 +23,7 @@ To uninstall:
 ## Usage
 
 ```sh
+atv help                          # list all commands, keys, and options
 atv scan                          # list Apple TVs and pairing status
 atv -d "Living Room" pair         # one-time; enter the PIN shown on the TV
 atv default "Living Room"         # device used when none is named

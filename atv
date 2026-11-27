@@ -47,6 +47,61 @@ ALIASES = {"ok": "select", "enter": "select", "back": "menu", "vol+": "volume_up
            "rew": "skip_backward"}
 
 
+HELP = """\
+usage: atv [-d DEVICE] [COMMAND] [ARGS...]
+
+Setup:
+  scan                 list Apple TVs on the network and their pairing status
+  pair                 pair with a device (one-time; enter the PIN shown on the TV)
+  default [NAME]       show or set the device used when none is named
+
+Control:
+  remote               interactive remote (the default when no command is given)
+  KEY [KEY...]         send buttons, e.g. `atv up up select`; append :hold for a
+                       long press (e.g. select:hold)
+  text STR             type into the focused text field
+  on | off             turn the device on or off
+  power                show power state
+
+Apps & media:
+  apps                 list installed apps
+  app NAME|ID|URL      launch an app by name, bundle id, or URL
+  playing              show what's currently playing
+
+Other:
+  help                 show this help
+
+Keys:
+  up down left right select menu home home_hold top_menu
+  play pause play_pause stop next previous
+  volume_up volume_down skip_forward skip_backward
+
+Key aliases:
+  ok, enter -> select    back -> menu         pp -> play_pause
+  vol+ -> volume_up      vol- -> volume_down  fwd -> skip_forward
+  rew -> skip_backward
+
+Remote mode keys:
+  arrows=move  enter=select  backspace/b=back  h=home  t=top menu
+  space=play/pause  +/-=volume  </>=skip  n/p=next/prev  q=quit
+
+Device selection (first match wins):
+  -d NAME              name (case-insensitive, substring ok), IP, or identifier
+  $ATV_DEVICE          same format
+  saved default        set with `atv default NAME`
+  only paired device   used automatically if there is just one
+  You can also put the device first: atv "Living Room" up
+
+Examples:
+  atv scan
+  atv -d "Living Room" pair
+  atv default "Living Room"
+  atv up up select
+  atv app netflix
+  ATV_DEVICE=basement atv menu
+"""
+
+
 def die(msg):
     print(f"atv: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -196,15 +251,17 @@ async def remote_loop(loop, atv):
 
 
 async def main():
-    p = argparse.ArgumentParser(prog="atv", description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("-d", "--device", help="Apple TV name / IP / identifier")
-    p.add_argument("command", nargs="?", default="remote",
-                   help="scan | pair | default NAME | remote | apps | app NAME | playing | "
-                        "on | off | power | text STR | key... (e.g. up down select menu home "
-                        "play_pause volume_up)")
+    p = argparse.ArgumentParser(prog="atv", add_help=False,
+                                usage="atv [-d DEVICE] [COMMAND] [ARGS...]  (see `atv help`)")
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("-d", "--device")
+    p.add_argument("command", nargs="?", default="remote")
     p.add_argument("rest", nargs="*")
+    p.format_help = lambda: HELP
     args = p.parse_args()
+    if args.help or args.command == "help":
+        print(HELP, end="")
+        return
     loop = asyncio.get_running_loop()
     storage = FileStorage.default_storage(loop)
     await storage.load()
