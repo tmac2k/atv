@@ -24,7 +24,9 @@ except ImportError:
 
 import argparse
 import asyncio
+import codecs
 import json
+import select
 import termios
 import tty
 from pathlib import Path
@@ -84,6 +86,7 @@ Key aliases:
 Remote mode keys:
   arrows=move  enter=select  backspace/b=back  h=home  t=top menu
   space=play/pause  +/-=volume  </>=skip  n/p=next/prev  q=quit
+  i or /=typing mode: type text, enter=send to TV, esc=cancel
 
 Device selection (first match wins):
   -d NAME              name (case-insensitive, substring ok), IP, or identifier
@@ -187,8 +190,11 @@ async def resolve(loop, storage, args):
 
 def _paired(storage, ident):
     for s in storage.settings:
-        if s.info.identifier == ident or ident in (s.info.identifier or ""):
-            return bool(s.protocols.companion.credentials)
+        p = s.protocols
+        ids = {p.airplay.identifier, p.companion.identifier, p.dmap.identifier,
+               p.mrp.identifier, p.raop.identifier}
+        if ident in ids:
+            return bool(p.companion.credentials)
     return False
 
 
@@ -227,6 +233,65 @@ def getch():
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+def read_line(prompt):
+    """Read a line in raw mode. Returns the text, or None if cancelled (Esc/Ctrl-C/Ctrl-D)."""
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    out = sys.stdout
+    buf = []
+    dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def getc():  # unbuffered, so select() below sees pending bytes
+        while True:
+            c = dec.decode(os.read(fd, 1))
+            if c:
+                return c
+
+    out.write("\r" + prompt)
+    out.flush()
+    try:
+        tty.setraw(fd)
+        while True:
+            ch = getc()
+            if ch in ("\r", "\n"):
+                out.write("\r\n")
+                return "".join(buf)
+            if ch in ("\x03", "\x04"):
+                out.write("\r\n")
+                return None
+            if ch == "\x1b":
+                # lone Esc cancels; swallow escape sequences (arrow keys etc.)
+                if not select.select([fd], [], [], 0.05)[0]:
+                    out.write("  (cancelled)\r\n")
+                    return None
+                if getc() in "[O":
+                    while not ("@" <= getc() <= "~"):
+                        pass
+                continue
+            if ch in ("\x7f", "\x08"):
+                if buf:
+                    buf.pop()
+                    out.write("\b \b")
+            elif ch == "\x15":  # Ctrl-U: clear line
+                out.write("\b \b" * len(buf))
+                buf.clear()
+            elif ch.isprintable():
+                buf.append(ch)
+                out.write(ch)
+            out.flush()
+    finally:
+        out.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+async def send_key(atv, key, action=None):
+    # volume moved from RemoteControl to Audio in pyatv; the old ones are deprecated
+    if key in ("volume_up", "volume_down"):
+        return await getattr(atv.audio, key)()
+    fn = getattr(atv.remote_control, key)
+    return await (fn(action) if action is not None else fn())
+
+
 REMOTE_KEYS = {
     "\x1b[A": "up", "\x1b[B": "down", "\x1b[D": "left", "\x1b[C": "right",
     "\r": "select", "\x7f": "menu", "b": "menu", "h": "home", "t": "top_menu",
@@ -237,15 +302,24 @@ REMOTE_KEYS = {
 
 async def remote_loop(loop, atv):
     print("arrows=move  enter=select  backspace/b=back  h=home  t=top menu  space=play/pause\n"
-          "+/-=volume  </>=skip  n/p=next/prev  q=quit")
+          "+/-=volume  </>=skip  n/p=next/prev  i or /=type text  q=quit")
     while True:
         ch = await loop.run_in_executor(None, getch)
         if ch in ("q", "\x03", "\x1b\x1b"):
             break
+        if ch in ("i", "/"):
+            text = await loop.run_in_executor(
+                None, read_line, "type (enter=send, esc=cancel)> ")
+            if text:
+                try:
+                    await atv.keyboard.text_append(text)
+                except Exception as e:
+                    print(f"\rtext: {e}  (is a text field focused on the TV?)")
+            continue
         cmd = REMOTE_KEYS.get(ch)
         if cmd:
             try:
-                await getattr(atv.remote_control, cmd)()
+                await send_key(atv, cmd)
             except Exception as e:
                 print(f"\r{cmd}: {e}")
 
@@ -302,7 +376,6 @@ async def main():
 
     atv = await pyatv.connect(conf, loop, storage=storage)
     try:
-        rc = atv.remote_control
         if cmd == "remote":
             print(f"Remote: {conf.name}")
             await remote_loop(loop, atv)
@@ -344,11 +417,10 @@ async def main():
                 k = k.removesuffix(":hold")
                 if k not in KEYS:
                     die(f"unknown command '{k}'")
-                fn = getattr(rc, k)
                 if hold and k in {"up", "down", "left", "right", "select", "menu", "home"}:
-                    await fn(InputAction.Hold)
+                    await send_key(atv, k, InputAction.Hold)
                 else:
-                    await fn()
+                    await send_key(atv, k)
                 await asyncio.sleep(0.15)
     finally:
         remaining = atv.close()
